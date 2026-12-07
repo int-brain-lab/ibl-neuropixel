@@ -28,3 +28,8 @@ class TestPlots(unittest.TestCase):
         )
         np.testing.assert_array_equal(np.argwhere(labels == 2), 66)
         np.testing.assert_array_equal(np.argwhere(labels == 1), 166)
+        # with destriped data (raw stands in for it): 50 ms of each, side by side
+        _, ax = ibldsp.plots.show_channels_labels(
+            raw, fs, labels, features, destriped=raw
+        )
+        np.testing.assert_allclose(ax[4].get_xlim(), [0, 0.05])

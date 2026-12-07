@@ -12,17 +12,22 @@ def show_channels_labels(
     xfeats,
     similarity_threshold=(-0.5, 1),
     psd_hf_threshold=0.02,
+    destriped=None,
 ):
     """
     Shows the features side by side a snippet of raw data
     :param sr:
+    :param destriped: (optional) destriped data of the same snippet (nc, ns), in Volts.
+     If given, the first 1500 samples (50 ms at 30 kHz) of the raw and destriped data
+     are shown side by side, instead of 3000 samples of raw data
     :return:
     """
     nc, ns = raw.shape
     raw = raw - np.mean(raw, axis=-1)[:, np.newaxis]  # removes DC offset
-    ns_plot = np.minimum(ns, 3000)
+    ns_plot = np.minimum(ns, 3000 if destriped is None else 1500)
+    ratios = [1, 1, 1, 8, 0.2] if destriped is None else [1, 1, 1, 4, 4, 0.2]
     fig, ax = plt.subplots(
-        1, 5, figsize=(18, 6), gridspec_kw={"width_ratios": [1, 1, 1, 8, 0.2]}
+        1, len(ratios), figsize=(18, 6), gridspec_kw={"width_ratios": ratios}
     )
     ax[0].plot(xfeats["xcor_hf"], np.arange(nc))
     ax[0].plot(  # plot channel below the similarity threshold as dead in black
@@ -59,8 +64,12 @@ def show_channels_labels(
     ax[2].plot([-0.75, -0.75], [0, nc], "y--")
     ax[2].set(yticklabels=[], xlabel="LF coherence", ylim=[0, nc], title="c) outside")
     ax[2].sharey(ax[0])
-    voltageshow(raw[:, :ns_plot], fs, ax=ax[3], cax=ax[4])
+    voltageshow(raw[:, :ns_plot], fs, ax=ax[3], cax=ax[-1])
     ax[3].sharey(ax[0])
+    if destriped is not None:  # the same samples destriped, on the same colour scale
+        voltageshow(destriped[:, :ns_plot], fs, ax=ax[4], ylabel="", title="destriped")
+        ax[3].set(title="raw")
+        ax[4].sharey(ax[0])
     fig.tight_layout()
     return fig, ax
 
