@@ -31,6 +31,7 @@ Homepage = "https://github.com/int-brain-lab/ibl-neuropixel"
 "Bug Tracker" = "https://github.com/int-brain-lab/ibl-neuropixel/issues"
 
 [project.optional-dependencies]
+curvelets = ["curvelets", "torch"]
 spikeinterface = ["spikeinterface[extractors]"]
 dev = ["pytest", "ruff"]
 gpu = ["pyfftw", "cupy"]
