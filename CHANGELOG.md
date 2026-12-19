@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### added
+- `ibldsp.curvelets.GeometryInvariantUDCT`: exactly invertible curvelet transform on a common depth grid in um, so that NP1 and NP2 coefficients share the same wedges (Hz, cycles/mm) and depths; mirror padding at the probe ends, `common_band` and `inside_probe` masks select the coefficients that transfer between probes
+
 ### fixed
 - NHP long (NP1030) geometry follows the SpikeGLX ProbeTable: 87 um column pitch, 20 um row pitch, mirrored on the 125 um shank
 

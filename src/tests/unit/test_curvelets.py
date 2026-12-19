@@ -4,6 +4,8 @@ import builtins
 
 import numpy as np
 import pytest
+
+import neuropixel
 from ibldsp import curvelets as ibl_curvelets
 
 
@@ -128,3 +130,108 @@ def test_input_validation():
         ibl_curvelets.curvelets_denoiser(np.zeros((32, 64), dtype=np.float32), nswx=30, num_scales=3)
     with pytest.raises(ValueError, match="batch_size"):
         ibl_curvelets.curvelets_denoiser(np.zeros((32, 64), dtype=np.float32), batch_size=0)
+
+
+def _analytic_field(h, z0=1500.0, x0=10.0, y0=30.0, ns=64):
+    """Extracellular field (nc, ns) of a vertical line of point current sources: a somatic sink and
+    dendritic return currents delayed with the distance to the soma, net current zero at each time."""
+    t = np.arange(ns) - 20.0
+    zs = z0 + 10.0 * np.arange(-40, 41)
+    dist = np.abs(zs - z0)
+    currents = (
+        np.exp(-0.5 * ((t[None, :] - dist[:, None] / 25.0) / 2.0) ** 2)
+        * np.exp(-dist / 150.0)[:, None]
+    )
+    currents[dist == 0] = -currents[dist > 0].sum(axis=0)
+    r = np.sqrt(
+        (h["x"][:, None] - np.mean(h["x"]) - x0) ** 2
+        + y0**2
+        + (h["y"][:, None] - zs[None, :]) ** 2
+    )
+    return (currents[None, :, :] / r[:, :, None]).sum(axis=1)
+
+
+@pytest.fixture(scope="module")
+def gudct():
+    """Geometry invariant transforms of the NP1 and NP2 single-shank geometries, float64."""
+    pytest.importorskip("torch")
+    pytest.importorskip("curvelets")
+    return {
+        v: ibl_curvelets.GeometryInvariantUDCT(
+            neuropixel.trace_header(version=v), dtype=np.float64
+        )
+        for v in (1, 2)
+    }
+
+
+def test_geometry_invariant_round_trip(gudct):
+    """NP1 is exactly reversible on the 20 um grid, NP2 up to its band above 25 cycles/mm."""
+    for v, tol in ((1, 1e-12), (2, 0.05)):
+        data = _analytic_field(neuropixel.trace_header(version=v))
+        rec = gudct[v].backward(gudct[v].forward(data), data.shape[1])
+        assert rec.shape == data.shape
+        assert np.linalg.norm(rec - data) / np.linalg.norm(data) < tol
+
+
+def test_geometry_invariance_np1_np2(gudct):
+    """The common band coefficients of C are the same on NP1 and NP2 at the same depths."""
+    ns = 64
+    tables = {v: gudct[v].wedge_table(ns) for v in (1, 2)}
+    np.testing.assert_array_equal(tables[1]["common_band"], tables[2]["common_band"])
+    np.testing.assert_allclose(tables[1]["kz_cpmm"], tables[2]["kz_cpmm"], atol=0.5)
+    coefs = {
+        v: gudct[v].forward(_analytic_field(neuropixel.trace_header(version=v))).numpy()
+        for v in (1, 2)
+    }
+    num = den = 0
+    for (_, r1), (_, r2) in zip(tables[1].iterrows(), tables[2].iterrows()):
+        if not r1["common_band"]:
+            continue
+        np.testing.assert_allclose(
+            r1["depth_um"][: r2["depth_um"].size], r2["depth_um"]
+        )
+        iz = (r2["depth_um"] > 600) & (r2["depth_um"] < 2300)
+        a, b = coefs[1][0, r1["index"][: iz.size][iz]], coefs[2][0, r2["index"][iz]]
+        num, den = num + np.sum(np.abs(a - b) ** 2), den + np.sum(np.abs(b) ** 2)
+    assert np.sqrt(num / den) < 0.1
+
+
+def test_geometry_invariant_edge_padding():
+    """Mirror padding prevents a field at the top of the probe from wrapping onto the bottom coefficients."""
+    pytest.importorskip("torch")
+    pytest.importorskip("curvelets")
+    h = neuropixel.trace_header(version=1)
+    data = _analytic_field(h, z0=3750.0)
+    leaks = []
+    for pad_um in (0, 320):
+        g = ibl_curvelets.GeometryInvariantUDCT(h, pad_um=pad_um, dtype=np.float64)
+        coefs = g.forward(data).numpy()
+        bottom = np.zeros(coefs.shape[1], dtype=bool)
+        for _, r in g.wedge_table(data.shape[1]).iterrows():
+            on_probe = (r["depth_um"] >= g.z_grid[0]) & (r["depth_um"] < 600)
+            bottom[r["index"][on_probe].ravel()] = True
+        leaks.append(np.sum(np.abs(coefs[:, bottom]) ** 2) / np.sum(np.abs(coefs) ** 2))
+        np.testing.assert_allclose(
+            g.backward(g.forward(data), data.shape[1]),
+            data,
+            atol=1e-10 * np.abs(data).max(),
+        )
+    # 18% of the energy wraps onto the bottom 600 um of the probe without padding, 0.2% with 320 um
+    assert leaks[0] > 0.05 and leaks[1] < 0.01
+
+
+def test_geometry_invariant_masks_and_validation(gudct):
+    """Masks have the size of the coefficients; unsupported geometries and shapes raise ValueError."""
+    ns = 64
+    ncoefs = gudct[1].forward(np.zeros((384, ns))).shape[1]
+    common, inside = gudct[1].common_band(ns), gudct[1].inside_probe(ns)
+    assert common.shape == inside.shape == (ncoefs,)
+    assert 0 < common.sum() < ncoefs and 0 < inside.sum() < ncoefs
+    with pytest.raises(ValueError, match="2 sites"):
+        ibl_curvelets.GeometryInvariantUDCT(neuropixel.trace_header(version="NPultra"))
+    with pytest.raises(ValueError, match="multi-shank"):
+        ibl_curvelets.GeometryInvariantUDCT(
+            neuropixel.dense_layout(version=2.4, nshank=4)
+        )
+    with pytest.raises(ValueError, match="shape"):
+        gudct[1].forward(np.zeros((383, ns)))
