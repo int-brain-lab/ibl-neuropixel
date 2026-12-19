@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### added
+- `ibldsp.harmonise`: zero-phase harmonisation of the NP1 / NP2 analog filters, giving every probe the same response; `ap_filters` / `lf_filters` read the filter chains from the meta-data, see `docs/neuropixels_filters.md`
+
 ### fixed
 - NHP long (NP1030) geometry follows the SpikeGLX ProbeTable: 87 um column pitch, 20 um row pitch, mirrored on the 125 um shank
 
