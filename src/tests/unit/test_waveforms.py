@@ -5,6 +5,7 @@ import unittest
 
 import numpy as np
 import pandas as pd
+import pytest
 import matplotlib.pyplot as plt
 import scipy
 
@@ -214,6 +215,54 @@ def test_compute_spatial_spread():
     # spike 1: peak on ch0, eu_dist=[0, 1, 2], |weights|=[8, 7, 7] -> (0+7+14)/22
     np.testing.assert_almost_equal(df["spatial_spread"].to_numpy(), np.array([0.4, 21 / 22]))
     assert (df["spatial_spread"].to_numpy() >= 0).all()
+
+
+def _make_spread_waves(version, y_cut=None, radius=150.0, decay_um=40.0):
+    """One spike on the NP1 or NP2 layout, exponential decay around a mid-probe channel, on the
+    channels within `radius`; those more than `y_cut` um below the peak channel are removed."""
+    h = trace_header(version=version, nshank=1)
+    xy = np.c_[h["x"], h["y"]]
+    d = np.hypot(*(xy - xy[200]).T)
+    keep = (d <= radius) & (xy[:, 1] - xy[200, 1] >= (-np.inf if y_cut is None else -y_cut))
+    t = np.arange(121)
+    wave = -np.exp(-(((t - 42) / 5.0) ** 2))[:, np.newaxis] * np.exp(-d[keep] / decay_um)
+    return wave[np.newaxis], np.c_[xy[keep], np.zeros(keep.sum())][np.newaxis]
+
+
+def _spread(arr, geometry, **kwargs):
+    df = waveforms.find_peak(arr)
+    return waveforms.compute_spatial_spread(arr, df, geometry, **kwargs)["spatial_spread"].to_numpy()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_spatial_spread_mirror_complete_neighbourhood(version):
+    """Mirroring does nothing when the channels extend equally on both sides."""
+    arr, geometry = _make_spread_waves(version)
+    np.testing.assert_array_equal(_spread(arr, geometry, mirror=True), _spread(arr, geometry))
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("y_cut", [0, 45, 100])
+def test_spatial_spread_mirror_shank_end(version, y_cut):
+    """At a shank end, mirroring recovers the spread of the complete neighbourhood, at either end."""
+    expected = _spread(*_make_spread_waves(version))
+    arr, geometry = _make_spread_waves(version, y_cut=y_cut)
+    assert _spread(arr, geometry)[0] < expected[0] - 0.5
+    np.testing.assert_allclose(_spread(arr, geometry, mirror=True), expected)
+    np.testing.assert_allclose(_spread(arr, geometry * [1, -1, 1], mirror=True), expected)
+
+
+def test_spatial_spread_mirror_padding():
+    """Channels padded with NaN coordinates and zero waveforms do not count, per spike."""
+    full, cut = _make_spread_waves(1), _make_spread_waves(1, y_cut=45)
+    n = full[0].shape[2]
+    pad = n - cut[0].shape[2]
+    arr = np.concatenate([full[0], np.pad(cut[0], ((0, 0), (0, 0), (0, pad)))])
+    geometry = np.concatenate(
+        [full[1], np.pad(cut[1], ((0, 0), (0, pad), (0, 0)), constant_values=np.nan)]
+    )
+    spread = _spread(arr, geometry, mirror=True)
+    np.testing.assert_allclose(spread, _spread(*full)[0])
 
 
 def _make_synthetic_slowness_wave(slowness_true, fs=30_000.0, n_channels=5, dy_um=20.0):
