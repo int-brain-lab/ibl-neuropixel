@@ -4,6 +4,7 @@
 
 ### added
 - `ibldsp.waveforms.compute_spatial_spread`: opt-in `mirror=True` mirrors the missing side of the neighbourhood at the ends of a shank, where the spread is otherwise underestimated
+- `ibldsp.waveforms.single_column`: projects multi-channel waveforms onto one 20 um column common to NP1 and NP2, so that multi-channel features (spatial spread, slowness) compare across probes
 
 ## [1.16.0] - 2026-12-26
 
