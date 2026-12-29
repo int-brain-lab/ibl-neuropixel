@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### added
+- `ibldsp.waveforms.compute_spatial_spread`: opt-in `mirror=True` mirrors the missing side of the neighbourhood at the ends of a shank, where the spread is otherwise underestimated
+
 ## [1.16.0] - 2026-12-26
 
 ### added

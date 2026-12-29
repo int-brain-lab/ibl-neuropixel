@@ -708,13 +708,40 @@ def weights_spk_ch(arr, weight_type="peak"):
     return weights
 
 
-def compute_spatial_spread(arr, df, channel_geometry, weight_type="peak"):
+def mirror_weights(channel_geometry, peak_trace_idx):
+    """
+    Multiplicity of each channel once the missing side of the probe is mirrored about the peak channel.
+
+    Near the end of a shank the neighbourhood of the peak channel is cut on one side. Assuming a
+    waveform symmetric along the shank, each missing channel is replaced by its mirror image on
+    the other side: the channels further along the shank than the short side reaches count twice.
+    A neighbourhood that extends equally on both sides is left unchanged.
+
+    :param channel_geometry: Matrix N(spikes) * N(channels) * 3 (spatial coordinates x, y, z), um,
+     y along the shank, NaN for missing channels
+    :param peak_trace_idx: index of the highest amplitude channel in the multi-channel waveform
+    :return: N(spikes) * N(channels) array of 1. and 2.
+    """
+    y = channel_geometry[:, :, 1]
+    dy = y - y[np.arange(y.shape[0]), peak_trace_idx][:, np.newaxis]
+    reach = np.minimum(np.nanmax(dy, axis=1), -np.nanmin(dy, axis=1))[:, np.newaxis]
+    # comparisons with NaN are False; half a micron absorbs rounding of the coordinates
+    return np.where(np.abs(dy) > reach + 0.5, 2.0, 1.0)
+
+
+def compute_spatial_spread(arr, df, channel_geometry, weight_type="peak", mirror=False):
     """
     Compute the spatial spread of a set of multi-channel waveforms and add it to `df`.
+
+    Without `mirror`, the spread is underestimated near the ends of a shank, where the far
+    channels are missing on one side. This affects short shanks most (e.g. the 96 channels of a
+    NP2.4 shank) and biases comparisons between probe types.
     :param arr: 3D np.array containing multi-channel waveforms; 3D dimensions have to be (wav, time, trace)
     :param df: dataframe of waveform features, output of find_peak(arr) (needs 'peak_trace_idx')
     :param channel_geometry: Matrix N(spikes) * N(channels) * 3 (spatial coordinates x, y, z)
     :param weight_type: value to be used as weight (implemented: peak), see weights_spk_ch
+    :param mirror: if True, mirror the missing side of the neighbourhood, see mirror_weights.
+     Overestimates the spread of neurons lying beyond the last channel
     :return: df, with an added 'spatial_spread' column (N(spikes),)
     """
     eu_dist = dist_chanel_from_peak(channel_geometry, df["peak_trace_idx"].to_numpy())
@@ -722,6 +749,10 @@ def compute_spatial_spread(arr, df, channel_geometry, weight_type="peak"):
     # weighted mean needs a non-negative weight (a distance-weighting), or the average can come out
     # nonsensical (even negative) whenever the signed weights nearly cancel out.
     weights = np.abs(weights_spk_ch(arr, weight_type))
+    if mirror:
+        weights = weights * mirror_weights(
+            channel_geometry, df["peak_trace_idx"].to_numpy()
+        )
     df["spatial_spread"] = spatial_spread_weighted(eu_dist, weights)
     return df
 
