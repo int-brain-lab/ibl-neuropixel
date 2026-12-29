@@ -265,6 +265,81 @@ def test_spatial_spread_mirror_padding():
     np.testing.assert_allclose(spread, _spread(*full)[0])
 
 
+def _make_column_waves(version, x=30.0, slowness=0.0, drop=None, radius=200.0):
+    """One spike of a source `x` um across and 25 um in front of the shank, on the NP1 or NP2 layout,
+    delayed by `slowness` (s/m) along the shank; `drop`: index of a channel to remove."""
+    h = trace_header(version=version, nshank=1)
+    xy = np.c_[h["x"] - h["x"].min(), h["y"]]
+    d = np.sqrt((xy[:, 0] - x) ** 2 + (xy[:, 1] - 2000) ** 2 + 25**2)
+    keep = d <= radius
+    if drop is not None:
+        keep[np.flatnonzero(keep)[drop]] = False
+    delay = slowness * (xy[keep, 1] - 2000) * 1e-6 * 30_000
+    wave = -np.exp(-(((np.arange(121)[:, np.newaxis] - 60 - delay) / 5.0) ** 2)) / d[keep]
+    return wave[np.newaxis], np.c_[xy[keep], np.zeros(keep.sum())][np.newaxis]
+
+
+def test_single_column_same_spread_across_probes():
+    """The single columns agree better than the layouts on the spread of the same spikes."""
+    gap, gap_column = [], []
+    for x in (0.0, 15.0, 30.0, 45.0):
+        waves = [_make_column_waves(version, x=x) for version in (1, 2)]
+        gap.append(np.diff([_spread(*w)[0] for w in waves])[0])
+        gap_column.append(np.diff([_spread(*waveforms.single_column(*w))[0] for w in waves])[0])
+    assert np.mean(np.abs(gap)) > 2
+    assert np.mean(np.abs(gap_column)) < np.mean(np.abs(gap)) / 2
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("slowness", [-0.8, 0.8])
+def test_single_column_slowness(version, slowness):
+    """The projection keeps the propagation along the shank: same slowness as on the channels.
+    The true value is not the reference, as the taper of compute_slowness biases both."""
+    waves = _make_column_waves(version, slowness=slowness)
+    expected, column = (
+        waveforms.compute_slowness(arr, waveforms.find_peak(arr), geometry)["slowness_s_per_m"]
+        for arr, geometry in (waves, waveforms.single_column(*waves))
+    )
+    assert np.sign(slowness) * expected[0] > 0.5
+    np.testing.assert_allclose(column, expected, atol=0.02)
+
+
+@pytest.mark.parametrize("version", [1, 2])
+@pytest.mark.parametrize("drop", [None, 10])
+def test_single_column_uniform(version, drop):
+    """A uniform waveform is unchanged, on a regular grid, even with a channel missing."""
+    arr, geometry = _make_column_waves(version, drop=drop)
+    arr = np.tile(arr[:, :, :1], (1, 1, arr.shape[2]))
+    arr_column, geometry_column = waveforms.single_column(arr, geometry)
+    np.testing.assert_allclose(arr_column, np.tile(arr[:, :, :1], (1, 1, arr_column.shape[2])))
+    np.testing.assert_allclose(np.diff(geometry_column[0, :, 1]), 20)
+    np.testing.assert_allclose(geometry_column[0, :, 1] % 20, 0)
+    np.testing.assert_array_equal(geometry_column[0, :, [0, 2]], 0)
+
+
+def test_single_column_one_channel_per_row():
+    """Shanks recorded on a single line of channels are supported."""
+    arr, geometry = _make_column_waves(2)
+    line = geometry[0, :, 0] == geometry[0, 0, 0]
+    _, geometry_column = waveforms.single_column(arr[:, :, line], geometry[:, line])
+    assert np.isfinite(geometry_column[0, :, 1]).sum() > 10
+
+
+def test_single_column_padding():
+    """Spikes are independent: NaN padding is ignored, a spike without two rows is left empty."""
+    arr, geometry = _make_column_waves(1)
+    expected, expected_geometry = waveforms.single_column(arr, geometry)
+    pad = ((0, 0), (0, 0), (0, 3))
+    arr = np.pad(arr, pad, constant_values=np.nan)
+    geometry = np.pad(geometry, ((0, 0), (0, 3), (0, 0)), constant_values=np.nan)
+    single = geometry.copy()
+    single[:, 1:] = np.nan
+    out, out_geometry = waveforms.single_column(np.r_[arr, arr], np.r_[geometry, single])
+    np.testing.assert_allclose(out[0], expected[0])
+    np.testing.assert_array_equal(out_geometry[0], expected_geometry[0])
+    assert np.all(out[1] == 0) and np.all(np.isnan(out_geometry[1]))
+
+
 def _make_synthetic_slowness_wave(slowness_true, fs=30_000.0, n_channels=5, dy_um=20.0):
     """Single-column, n_channels waveform, each channel a copy of a smooth template
     pulse sub-sample shifted (via fshift) by exactly `slowness_true * dy`, so

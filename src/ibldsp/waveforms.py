@@ -4,6 +4,7 @@ Throughout the code, the convention is to have 2D waveforms in the (time, traces
 For efficiency, several wavforms are fed in a memory contiguous manner: (iwaveform, time, traces)
 """
 
+import functools
 import itertools
 
 import numpy as np
@@ -727,6 +728,119 @@ def mirror_weights(channel_geometry, peak_trace_idx):
     reach = np.minimum(np.nanmax(dy, axis=1), -np.nanmin(dy, axis=1))[:, np.newaxis]
     # comparisons with NaN are False; half a micron absorbs rounding of the coordinates
     return np.where(np.abs(dy) > reach + 0.5, 2.0, 1.0)
+
+
+@functools.lru_cache(maxsize=4096)
+def _single_column_matrix(y, dz, cutoff):
+    """
+    Depth grid and matrix projecting the channels of a neighbourhood onto a single column.
+
+    Parameters
+    ----------
+    y : tuple of float
+        Depth of each channel (um); a tuple so that the result is cached per layout.
+    dz : float
+        Pitch of the depth grid (um).
+    cutoff : float
+        Highest spatial frequency kept (cycles / mm).
+
+    Returns
+    -------
+    grid : ndarray, shape (n_grid,)
+        Multiples of `dz` between the first and the last complete row (um), empty with less than two rows.
+    matrix : ndarray, shape (n_grid, n_channels)
+        Each row sums to one.
+    """
+    rows, inverse, count = np.unique(
+        np.round(y, 3), return_inverse=True, return_counts=True
+    )
+    # the mean of an incomplete row would sit on one side of the shank: leave those rows out
+    complete = count == count.max(initial=0)
+    row_mean = (inverse == np.flatnonzero(complete)[:, np.newaxis]) / count[
+        complete, np.newaxis
+    ]
+    rows = rows[complete]
+    if rows.size < 2:
+        return np.zeros(0), np.zeros((0, len(y)))
+    grid = dz * np.arange(
+        np.ceil(rows[0] / dz - 1e-9), np.floor(rows[-1] / dz + 1e-9) + 1
+    )
+    fc = min(cutoff * 1e-3, 0.5 / np.median(np.diff(rows)), 0.5 / dz)  # cycles / um
+    # Kaiser-windowed sinc; the rows are mirrored about the first and last ones to limit edge effects
+    resample = np.zeros((grid.size, rows.size))
+    for image, keep in (
+        (rows, slice(None)),
+        (2 * rows[0] - rows, slice(1, None)),
+        (2 * rows[-1] - rows, slice(None, -1)),
+    ):
+        delta = grid[:, np.newaxis] - image[keep]
+        window = np.i0(8.0 * np.sqrt(np.clip(1 - (delta * fc / 8) ** 2, 0, None)))
+        resample[:, keep] += np.sinc(2 * fc * delta) * window * (np.abs(delta) < 8 / fc)
+    resample /= resample.sum(axis=1, keepdims=True)
+    return grid, resample @ row_mean
+
+
+def single_column(arr, channel_geometry, dz=20.0, cutoff=12.5):
+    """
+    Project multi-channel waveforms onto a single column of evenly spaced virtual channels.
+
+    The NP1 (staggered, 20 um rows) and NP2 (aligned, 15 um rows) layouts sample the same spike
+    differently, which biases multi-channel features such as the spatial spread or the slowness.
+    Here the channels of each row are averaged, then the rows are low-pass filtered and resampled
+    on a depth grid common to all probes.
+
+    Use the output for multi-channel features only: averaging and filtering lower the amplitudes,
+    single-channel features belong on the original channels. The values differ from those computed
+    on the original channels (the spread is smaller, as the lateral distances are gone), so do not
+    mix the two. Evaluated on average waveforms, not on single spikes. A difference of about 2 um in
+    spread remains for neurons at the edges of the shank, of opposite sign on the two edges.
+
+    Parameters
+    ----------
+    arr : ndarray, shape (n_spikes, n_samples, n_channels)
+        Multi-channel waveforms.
+    channel_geometry : ndarray, shape (n_spikes, n_channels, 3)
+        Coordinates x, y, z (um), y along the shank, NaN for missing channels. The channels of a
+        spike have to belong to a single shank.
+    dz : float, default=20.0
+        Pitch of the depth grid (um).
+    cutoff : float, default=12.5
+        Highest spatial frequency kept (cycles / mm), lowered to the Nyquist frequency of the rows
+        or of the grid if needed. The default is the band shared by NP1 and NP2.
+
+    Returns
+    -------
+    arr_column : ndarray, shape (n_spikes, n_samples, n_grid)
+        Waveforms on the column, padded with zeros.
+    geometry_column : ndarray, shape (n_spikes, n_grid, 3)
+        Coordinates (0, y, 0) with y a multiple of `dz`, padded with NaN. All NaN for spikes with
+        less than two rows of channels.
+
+    Notes
+    -----
+    The peak channel changes: run `find_peak` on the output before computing features.
+
+    Examples
+    --------
+    >>> arr_column, geometry_column = single_column(arr, channel_geometry)
+    >>> df = find_peak(arr_column)
+    >>> df = compute_spatial_spread(arr_column, df, geometry_column, mirror=True)
+    >>> df = compute_slowness(arr_column, df, geometry_column)
+    """
+    valid = np.isfinite(channel_geometry[:, :, 1])
+    projections = [
+        _single_column_matrix(tuple(y[ok].tolist()), dz, cutoff)
+        for y, ok in zip(channel_geometry[:, :, 1], valid)
+    ]
+    n_grid = max((grid.size for grid, _ in projections), default=0)
+    arr_column = np.zeros(
+        (*arr.shape[:2], max(n_grid, 1)), dtype=np.result_type(arr.dtype, np.float32)
+    )
+    geometry_column = np.full((arr.shape[0], max(n_grid, 1), 3), np.nan)
+    for i, (grid, matrix) in enumerate(projections):
+        arr_column[i, :, : grid.size] = arr[i][:, valid[i]] @ matrix.T
+        geometry_column[i, : grid.size] = grid[:, np.newaxis] * [0, 1, 0]
+    return arr_column, geometry_column
 
 
 def compute_spatial_spread(arr, df, channel_geometry, weight_type="peak", mirror=False):
